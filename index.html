@@ -432,6 +432,9 @@ function lastAmount(line) {
   const re = /[¥￥]?\s?([0-9][0-9,]{0,8})\s?円?/g;
   let match, found = null;
   while ((match = re.exec(line)) !== null) {
+    // 「10%」のようなパーセント値は金額ではない
+    const next = line.charAt(match.index + match[0].length);
+    if (next === '%' || next === '％') continue;
     const digits = match[1].replace(/,/g, '');
     if (digits.length <= 7) {
       const v = parseInt(digits, 10);
@@ -439,6 +442,19 @@ function lastAmount(line) {
     }
   }
   return found;
+}
+
+/* JANコードなど、数字だけが8桁以上並ぶ行（商品バーコード） */
+function isBarcodeLine(line) {
+  return /^[0-9]{8,}$/.test(line.replace(/[\s-]/g, ''));
+}
+
+/* 「·99」「¥3」「297)」のような金額だけの行。OCRは¥を·や・に誤読することがある */
+function pricePart(line) {
+  const m = line.match(/^[·・•.\s]*[¥￥]?\s*([0-9][0-9,]{0,6})\s*円?\s*[)）]?\s*$/);
+  if (!m) return null;
+  const v = parseInt(m[1].replace(/,/g, ''), 10);
+  return v > 0 ? v : null;
 }
 
 function parseDate(lines) {
@@ -485,7 +501,14 @@ function parseReceiptText(text) {
     if (!TOTAL_KEYWORDS.some(k => line.includes(k))) continue;
     if (TOTAL_EXCLUDE.some(k => line.includes(k))) continue;
     let amt = lastAmount(line);
-    if (!amt && i + 1 < lines.length) amt = lastAmount(lines[i + 1]);
+    if (!amt && i + 1 < lines.length) {
+      // 「合計」と金額が別の行に割れているレシート。ただし次の行が
+      // 金額だけの行である場合に限る（「10%対象額」等を拾わないため）
+      const nextPrice = pricePart(lines[i + 1]);
+      if (nextPrice != null && !TOTAL_EXCLUDE.some(k => lines[i + 1].includes(k))) {
+        amt = { value: nextPrice, matched: lines[i + 1] };
+      }
+    }
     if (amt && amt.value < 1000000) { total = amt.value; totalIdx = i; break; }
   }
 
@@ -495,10 +518,23 @@ function parseReceiptText(text) {
   let pendingName = null;
   for (let i = 1; i < Math.min(totalIdx, lines.length); i++) {
     const line = lines[i];
+    // 商品バーコードは読み飛ばす（直前の品名は保持 — 品名とバーコードと価格が並ぶレシートがある）
+    if (isBarcodeLine(line)) continue;
     // 日付・時刻・住所・電話などの行は品目ではない
     if (/20[0-9]{2}[年/.-]|令和|[0-9]{1,2}:[0-9]{2}/.test(line)) { pendingName = null; continue; }
     if (/[都道府県市区町村]/.test(line) && /[0-9]+-[0-9]+|丁目|番地/.test(line)) { pendingName = null; continue; }
     if (NOISE.some(n => line.includes(n))) { pendingName = null; continue; }
+    // 金額だけの行：直前に品名が保留されていればペアにする。
+    // 保留がなければ列分離レシートの金額ブロックなので、後段の列分離モードに委ねる
+    const pv = pricePart(line);
+    if (pv != null) {
+      if (pendingName && pv <= 99999 && (!total || pv <= total)) {
+        const cat = classifyItem(pendingName, storeCat);
+        items.push({ name: pendingName, price: pv, category: cat, autoCategory: cat });
+      }
+      pendingName = null;
+      continue;
+    }
     const amt = lastAmount(line);
     if (!amt) {
       // 価格のない行 → 次の行が価格だけなら品名として保留
@@ -521,8 +557,52 @@ function parseReceiptText(text) {
     if (!name || name.length > 30) continue;
     if (ITEM_STOPWORDS.some(k => name.includes(k))) continue;
     if ((name.match(/[0-9]/g) || []).length * 2 > name.length) continue;
+    // 品名は日本語を含むか、英字で始まる（レジ番号などの英数字コードを弾く）
+    if (!/[぀-ヿ一-鿿]/.test(name) && !/^[A-Za-z]/.test(name)) continue;
     const cat = classifyItem(name, storeCat);
     items.push({ name, price: amt.value, category: cat, autoCategory: cat });
+  }
+
+  // 列分離モード：品名の列と金額の列が別ブロックとして読まれるレシートに対応。
+  // ラベル行（品名・合計・現金…）と金額だけの行を順番どおりに突き合わせる。
+  if (items.length === 0) {
+    const prices = [];
+    const labels = [];
+    for (const line of lines) {
+      if (line === storeName) continue;
+      const pv = pricePart(line);
+      if (pv != null) { prices.push(pv); continue; }
+      if (isBarcodeLine(line)) continue;
+      if (/20[0-9]{2}[年/.-]|令和|[0-9]{1,2}:[0-9]{2}/.test(line)) continue;
+      if (/[都道府県市区町村]/.test(line) && /[0-9]+-[0-9]+|丁目|番地/.test(line)) continue;
+      if (NOISE.some(n => line.includes(n))) continue;
+      if (!/[぀-ヿ一-鿿]/.test(line)) continue;      // 日本語を含まない行はラベルではない
+      if (/。|です|ます|ください/.test(line)) continue;               // 注意書きの文
+      if (line.length > 30) continue;
+      if ((line.match(/[0-9]/g) || []).length * 2 > line.length) continue; // 登録番号など数字だらけの行
+      labels.push(line);
+    }
+    // ラベル数と金額数が一致するときだけ信用してペアリングする
+    if (prices.length >= 2 && labels.length === prices.length) {
+      for (let i = 0; i < labels.length; i++) {
+        const name = labels[i];
+        const price = prices[i];
+        if (TOTAL_KEYWORDS.some(k => name.includes(k)) && !TOTAL_EXCLUDE.some(k => name.includes(k))) {
+          total = price;
+          continue;
+        }
+        if (ITEM_STOPWORDS.some(k => name.includes(k))) continue;
+        if (price > 99999) continue;
+        const cat = classifyItem(name, storeCat);
+        items.push({ name, price, category: cat, autoCategory: cat });
+      }
+      if (total != null) {
+        // 合計より高い「品目」は現金・預り金などの取り違え — 除外する
+        for (let i = items.length - 1; i >= 0; i--) {
+          if (items[i].price > total) items.splice(i, 1);
+        }
+      }
+    }
   }
 
   // 合計との整合
@@ -1094,9 +1174,14 @@ function saveDraft() {
       createdAt: Date.now(),
     });
   }
-  // 訂正の学習
+  // 訂正の学習（品目単位）
   for (const it of d.items) {
     if (it.name && it.category !== it.autoCategory) rules[it.name] = it.category;
+  }
+  // 店単位の学習：レシート全体が1カテゴリで、自動判定と違ったら店名で覚える
+  const groupCats = Object.keys(groups);
+  if (groupCats.length === 1 && groupCats[0] !== d.storeCat && d.store && d.store !== 'レシート') {
+    rules[d.store] = groupCats[0];
   }
   saveTxs(); saveRules();
   toast('保存しました');

@@ -393,7 +393,7 @@ function toast(msg) {
 const STORE_KEYWORDS = [
   ['セブン','conv'],['ローソン','conv'],['ファミリーマート','conv'],['ファミマ','conv'],['ミニストップ','conv'],['デイリーヤマザキ','conv'],['NewDays','conv'],
   ['ヤマザワ','super'],['イオン','super'],['ヨークベニマル','super'],['西友','super'],['SEIYU','super'],['ライフ','super'],['マックスバリュ','super'],['業務スーパー','super'],['イトーヨーカドー','super'],['みやぎ生協','super'],['コープ','super'],['COOP','super'],['ウジエ','super'],
-  ['マクドナルド','eat'],['モスバーガー','eat'],['ケンタッキー','eat'],['松屋','eat'],['すき家','eat'],['吉野家','eat'],['なか卯','eat'],['ガスト','eat'],['サイゼリヤ','eat'],['スターバックス','eat'],['ドトール','eat'],['タリーズ','eat'],['丸亀製麺','eat'],['はま寿司','eat'],['スシロー','eat'],['くら寿司','eat'],['大戸屋','eat'],['王将','eat'],['ラーメン','eat'],['食堂','eat'],
+  ['マクドナルド','eat'],['STARBUCKS','eat'],['スタバ','eat'],['モスバーガー','eat'],['ケンタッキー','eat'],['松屋','eat'],['すき家','eat'],['吉野家','eat'],['なか卯','eat'],['ガスト','eat'],['サイゼリヤ','eat'],['スターバックス','eat'],['ドトール','eat'],['タリーズ','eat'],['丸亀製麺','eat'],['はま寿司','eat'],['スシロー','eat'],['くら寿司','eat'],['大戸屋','eat'],['王将','eat'],['ラーメン','eat'],['食堂','eat'],
   ['ツルハ','daily'],['マツモトキヨシ','daily'],['ウエルシア','daily'],['サンドラッグ','daily'],['カワチ','daily'],['ダイソー','daily'],['セリア','daily'],['キャンドゥ','daily'],['ニトリ','daily'],['無印良品','daily'],['ドン・キホーテ','daily'],['ドンキ','daily'],['カインズ','daily'],
   ['JR','trans'],['地下鉄','trans'],['バス','trans'],['タクシー','trans'],['ENEOS','trans'],['エネオス','trans'],['出光','trans'],['駐車場','trans'],['パーキング','trans'],
   ['病院','med'],['クリニック','med'],['医院','med'],['歯科','med'],['薬局','med'],['調剤','med'],
@@ -424,17 +424,17 @@ function classifyItem(name, fallback) {
    完璧を狙わない — 確認画面で1タップ修正できる前提の設計。 */
 
 const TOTAL_KEYWORDS = ['合計','合 計','ご請求','請求金額','お会計','お買上げ計','お買い上げ計','総合計'];
-const TOTAL_EXCLUDE = ['小計','対象','税抜','外税','ポイント','クーポン'];
-const ITEM_STOPWORDS = ['小計','合計','合 計','釣','預','現金','クレジット','カード','交通系','電子マネー','対象','税','ポイント','値引','割引','点数','残高','チャージ','支払','レジ袋','ありがとう','またお越し','領収','TEL','電話','営業時間','バーコード','会員'];
+const TOTAL_EXCLUDE = ['小計','対象','税抜','外税','本体','ポイント','クーポン'];
+const ITEM_STOPWORDS = ['小計','合計','合 計','釣','預','現金','クレジット','カード','交通系','電子マネー','対象','税','ポイント','値引','割引','点数','残高','チャージ','支払','レジ袋','ありがとう','またお越し','領収','TEL','電話','営業時間','バーコード','会員','カスタム','本体'];
 const NOISE = ['TEL','Tel','tel','電話','〒','FAX','レジ','取引','No.','NO.','http','www','ポイント','会員','バーコード'];
 
 function lastAmount(line) {
   const re = /[¥￥]?\s?([0-9][0-9,]{0,8})\s?円?/g;
   let match, found = null;
   while ((match = re.exec(line)) !== null) {
-    // 「10%」のようなパーセント値や「89g」「500ml」のような単位付き数値は金額ではない
+    // 「10%」のようなパーセント値、「89g」のような単位付き、「（1点）」のような個数は金額ではない
     const next = line.charAt(match.index + match[0].length);
-    if (next === '%' || next === '％' || /[a-zA-Z]/.test(next)) continue;
+    if (next === '%' || next === '％' || /[a-zA-Z点個コケ品枚名回杯]/.test(next)) continue;
     const digits = match[1].replace(/,/g, '');
     if (digits.length <= 7) {
       const v = parseInt(digits, 10);
@@ -622,6 +622,22 @@ function parseReceiptText(text) {
         for (let i = items.length - 1; i >= 0; i--) {
           if (items[i].price > total) items.splice(i, 1);
         }
+      }
+    }
+  }
+
+  // 検算フォールバック：品目も合計も取れないほど行順が乱れたレシートでは、
+  // 「支払額 − 合計 = お釣り」を満たす3つの金額を探して総合計を推定する
+  if (items.length === 0 && total == null) {
+    const nums = lines.map(l => (isQuantityLine(l) ? null : pricePart(l))).filter(v => v != null);
+    const numSet = new Set(nums);
+    const sorted = [...numSet].sort((a, b) => b - a);
+    outer:
+    for (const cash of sorted) {
+      for (const cand of sorted) {
+        if (cand >= cash) continue;
+        const change = cash - cand;
+        if (change > 0 && numSet.has(change)) { total = cand; break outer; }
       }
     }
   }
@@ -957,7 +973,7 @@ function renderSettings() {
     <div class="label">このアプリについて</div>
     <div class="card" style="padding:2px 14px">
       <div class="set-row"><span class="grow">アプリ名</span><span class="val">家計簿Neo</span></div>
-      <div class="set-row"><span class="grow">バージョン</span><span class="val">1.2</span></div>
+      <div class="set-row"><span class="grow">バージョン</span><span class="val">1.3</span></div>
     </div>
     <input type="file" id="import-file" accept=".json,application/json" style="display:none" onchange="importBackup(this)">`;
 }

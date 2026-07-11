@@ -432,9 +432,9 @@ function lastAmount(line) {
   const re = /[¥￥]?\s?([0-9][0-9,]{0,8})\s?円?/g;
   let match, found = null;
   while ((match = re.exec(line)) !== null) {
-    // 「10%」のようなパーセント値は金額ではない
+    // 「10%」のようなパーセント値や「89g」「500ml」のような単位付き数値は金額ではない
     const next = line.charAt(match.index + match[0].length);
-    if (next === '%' || next === '％') continue;
+    if (next === '%' || next === '％' || /[a-zA-Z]/.test(next)) continue;
     const digits = match[1].replace(/,/g, '');
     if (digits.length <= 7) {
       const v = parseInt(digits, 10);
@@ -447,6 +447,14 @@ function lastAmount(line) {
 /* JANコードなど、数字だけが8桁以上並ぶ行（商品バーコード） */
 function isBarcodeLine(line) {
   return /^[0-9]{8,}$/.test(line.replace(/[\s-]/g, ''));
+}
+
+/* 「1」「2個」「×3」のような個数の行。金額と誤認しないためのチェック */
+function isQuantityLine(line) {
+  const m = line.match(/^[×xX✕]?\s*([0-9]{1,2})\s*(個|点|コ|ケ|品)?\s*$/);
+  if (!m) return false;
+  if (m[2] || /^[×xX✕]/.test(line)) return true;  // 単位か×記号が付いていれば個数
+  return parseInt(m[1], 10) <= 9;                  // 裸の1桁数字は個数とみなす（¥1〜9の商品は実在しない）
 }
 
 /* 「·99」「¥3」「297)」のような金額だけの行。OCRは¥を·や・に誤読することがある */
@@ -524,6 +532,8 @@ function parseReceiptText(text) {
     if (/20[0-9]{2}[年/.-]|令和|[0-9]{1,2}:[0-9]{2}/.test(line)) { pendingName = null; continue; }
     if (/[都道府県市区町村]/.test(line) && /[0-9]+-[0-9]+|丁目|番地/.test(line)) { pendingName = null; continue; }
     if (NOISE.some(n => line.includes(n))) { pendingName = null; continue; }
+    // 個数だけの行（品名と金額の間に挟まる）。品名の保留は維持して読み飛ばす
+    if (isQuantityLine(line)) continue;
     // 金額だけの行：直前に品名が保留されていればペアにする。
     // 保留がなければ列分離レシートの金額ブロックなので、後段の列分離モードに委ねる
     const pv = pricePart(line);
@@ -542,6 +552,16 @@ function parseReceiptText(text) {
           !ITEM_STOPWORDS.some(k => line.includes(k)) &&
           (line.match(/[0-9]/g) || []).length * 2 <= line.length) {
         pendingName = line;
+      } else {
+        pendingName = null;
+      }
+      continue;
+    }
+    // 「品名 1」のように行末が個数のケース：個数を外して品名として保留する
+    if (amt.value <= 9 && !/[¥￥円]/.test(amt.matched)) {
+      const nm = line.replace(/[×xX✕]?\s*[0-9]{1,2}\s*(個|点|コ|ケ|品)?\s*$/, '').trim();
+      if (nm && nm.length <= 30 && !ITEM_STOPWORDS.some(k => nm.includes(k))) {
+        pendingName = nm;
       } else {
         pendingName = null;
       }
@@ -570,6 +590,7 @@ function parseReceiptText(text) {
     const labels = [];
     for (const line of lines) {
       if (line === storeName) continue;
+      if (isQuantityLine(line)) continue;   // 個数の列は金額ではない
       const pv = pricePart(line);
       if (pv != null) { prices.push(pv); continue; }
       if (isBarcodeLine(line)) continue;
@@ -936,7 +957,7 @@ function renderSettings() {
     <div class="label">このアプリについて</div>
     <div class="card" style="padding:2px 14px">
       <div class="set-row"><span class="grow">アプリ名</span><span class="val">家計簿Neo</span></div>
-      <div class="set-row"><span class="grow">バージョン</span><span class="val">1.1</span></div>
+      <div class="set-row"><span class="grow">バージョン</span><span class="val">1.2</span></div>
     </div>
     <input type="file" id="import-file" accept=".json,application/json" style="display:none" onchange="importBackup(this)">`;
 }
